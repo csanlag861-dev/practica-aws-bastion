@@ -1,299 +1,253 @@
 # Observatorio de actividad sísmica
 
-Guía didáctica para desplegar el dashboard de Streamlit en AWS y permitir que
-el profesor lo consulte desde su propio ordenador mediante una URL HTTPS. El
-despliegue usa Docker Compose y Caddy: solo el proxy HTTPS queda accesible
-desde Internet; Streamlit y PostgreSQL permanecen en puertos privados.
+Cuadro de mando interactivo para explorar terremotos de magnitud 4 o superior
+del catálogo USGS. El proyecto combina una aplicación en Streamlit, datos
+históricos almacenados en PostgreSQL y una instantánea comprimida para poder
+publicar la aplicación sin exponer la base de datos.
 
-## 1. ¿Qué hace el proyecto?
+## Aplicación publicada
 
-El dashboard presenta terremotos de la fuente USGS almacenados en PostgreSQL.
-Permite seleccionar fechas, comparar dos periodos y filtrar los eventos por
-magnitud, profundidad y texto del lugar. También muestra métricas, gráficos y
-los eventos de mayor magnitud.
+**Ver el cuadro de mando:**
+<https://practica-aws-bastion-noubste42occmxyj5hwrcb.streamlit.app/>
 
-La aplicación no descarga los datos sísmicos directamente: consulta la vista
-`v_terremotos` de la base de datos. Esa vista debe existir y proporcionar, como
-mínimo, las columnas `id`, `time_utc`, `mag`, `mag_type`, `place` y `depth_km`.
+La aplicación de Streamlit Community Cloud funciona con una **instantánea
+estática** incluida en el repositorio. No abre conexiones a AWS ni se actualiza
+automáticamente. En la barra lateral se indica la fecha de extracción y hasta
+qué fecha llegan los eventos.
 
-## 2. Arquitectura del despliegue
+## Qué muestra
+
+Los controles del panel lateral permiten seleccionar el periodo en UTC, la
+magnitud mínima, el intervalo de profundidad, filtrar por texto del lugar e
+incluir o excluir eventos sin dato (ND). El cuadro de mando presenta:
+
+- Terremotos por día y magnitud máxima.
+- Número de eventos fuertes (magnitud 6 o superior) y profundidad mediana.
+- Evolución temporal, distribución por magnitud y por profundidad.
+- Las diez zonas con más eventos y una tabla con los cinco terremotos de mayor
+  magnitud.
+- Comparación con el mismo periodo del año anterior cuando hay cobertura para
+  ambos periodos.
+
+Las zonas son aproximadas: se obtienen del último fragmento del campo `place`
+publicado por USGS; no representan una clasificación geográfica oficial. El
+cuadro de mando es descriptivo y no predice terremotos ni evalúa el riesgo.
+
+## Datos: origen, descarga y preparación
+
+La fuente es el [USGS Earthquake Catalog (API FDSN)](https://earthquake.usgs.gov/fdsnws/event/1/).
+La descarga histórica se realizó consultando la API para eventos de tipo
+terremoto (`eventtype=earthquake`) y magnitud mínima 4. La API limita el tamaño
+de cada respuesta, por lo que la descarga se pagina con `limit` y `offset`.
+Los eventos se almacenan en PostgreSQL para su consulta analítica.
+
+La aplicación espera que PostgreSQL exponga la vista `v_terremotos` con estas
+columnas: `id`, `time_utc`, `mag`, `mag_type`, `place`, `lon`, `lat` y
+`depth_km`. El proyecto no modifica las tablas operativas de ingesta: usa esa
+vista como interfaz de lectura.
+
+Para publicar en Streamlit Community Cloud, se genera una instantánea desde
+esa vista con [`notebooks/exportar_datos.ipynb`](notebooks/exportar_datos.ipynb):
+
+1. El notebook se conecta a PostgreSQL a través del túnel SSH y consulta los
+   registros de `v_terremotos`.
+2. Escribe `terremotos.csv.gz`, un CSV comprimido, junto con
+   `instantanea.json`, que registra la fecha de extracción, el número de filas
+   y la cobertura temporal.
+3. Comprueba el número de filas releyendo el CSV. Los dos archivos se copian a
+   `dashboard/datos/`, que es la ubicación que lee la aplicación en modo
+   archivo.
+
+La instantánea actualmente incluida contiene **32.477 registros**, desde el
+**1 de enero de 2024** hasta el **31 de diciembre de 2025**. Se extrajo el
+**3 de diciembre de 2026**. Estos valores describen el archivo versionado; no
+significan que los datos se refresquen solos. Para incorporar datos nuevos hay
+que volver a generar la instantánea, copiar ambos archivos a `dashboard/datos/`
+y publicar los cambios.
+
+> El notebook versionado exporta datos desde PostgreSQL; no vuelve a descargar
+> el histórico desde USGS. La ingesta original desde la API y su carga en la
+> base de datos son una etapa previa del proyecto.
+
+## Dos modos de inicialización
+
+La aplicación usa el mismo código y las mismas visualizaciones en ambos modos.
+La variable `FUENTE_DATOS` permite elegir explícitamente la fuente. Si no se
+define, usa PostgreSQL cuando existe `POSTGRES_HOST` y, en caso contrario, el
+archivo.
+
+| Modo | Fuente | Uso previsto | ¿Se actualiza? |
+|---|---|---|---|
+| `archivo` | `dashboard/datos/terremotos.csv.gz` | Streamlit Community Cloud y ejecución local sin AWS | No; hasta regenerar y publicar el archivo |
+| `db` | Vista `v_terremotos` de PostgreSQL | Ejecución local con Docker y túnel SSH a AWS | Sí; consulta la base de datos al cargar los datos |
+
+En modo `db`, la aplicación consulta en PostgreSQL la cobertura temporal y los
+eventos correspondientes al periodo y al texto de lugar seleccionados. En
+modo `archivo`, lee el CSV comprimido, aplica esos filtros en memoria y
+presenta la fecha de extracción para dejar clara la antigüedad de los datos.
+
+## Arquitectura
+
+### Aplicación publicada
 
 ```text
-Ordenador del profesor
-        │ HTTPS (443)
-        ▼
-DNS del proyecto ──► Caddy (servidor AWS)
-                         │ proxy local
-                         ▼
-                    Streamlit :8501
-                         │ red Docker
-                         ▼
-                    ssh-tunnel :5432 ── SSH ──► servidor PostgreSQL
+Navegador
+   │
+   ▼
+Streamlit Community Cloud
+   │
+   └── Streamlit: dashboard/app.py
+          └── dashboard/datos/terremotos.csv.gz
+              (instantánea versionada en Git)
 ```
 
-Caddy termina HTTPS y reenvía las peticiones a Streamlit, que Compose enlaza a
-`127.0.0.1:8501` en el servidor. El servicio `ssh-tunnel` conecta con la
-máquina que aloja PostgreSQL y expone la conexión solo dentro de la red Docker.
-El profesor solo necesita abrir la URL HTTPS; no necesita una cuenta SSH ni un
-túnel en su ordenador.
+La aplicación pública no necesita credenciales de AWS ni acceso a PostgreSQL.
+El repositorio aporta la aplicación, sus dependencias y los datos públicos
+incluidos en la instantánea.
 
-> **Importante:** este repositorio no crea las instancias EC2 ni la base de
-> datos. Antes de continuar, deben estar disponibles un servidor Linux para el
-> dashboard y el servidor PostgreSQL con la vista `v_terremotos`.
+### Ejecución local conectada a AWS
 
-## 3. Requisitos previos
+```text
+Streamlit / Jupyter en Docker
+   │
+   ▼
+ssh-tunnel (contenedor)
+   │ SSH y reenvío del puerto PostgreSQL
+   ▼
+Servidor PostgreSQL en AWS
+   └── vista v_terremotos
+```
 
-- Una instancia Linux accesible por SSH para alojar el dashboard (por ejemplo,
-  Ubuntu 24.04), con una dirección pública estable o Elastic IP.
-- Un dominio o subdominio cuyo registro DNS `A` apunte a la dirección pública
-  de esa instancia. Caddy lo necesita para obtener un certificado HTTPS
-  confiable automáticamente.
-- Acceso de red desde esa instancia al puerto SSH del servidor PostgreSQL.
-- Una clave privada autorizada para que el contenedor `ssh-tunnel` se conecte
-  al servidor PostgreSQL.
-- Docker Engine y el complemento Docker Compose instalados en el servidor.
+Docker Compose inicia un túnel SSH hacia el servidor configurado y conecta
+Streamlit y Jupyter a PostgreSQL a través de ese túnel. Streamlit y Jupyter se
+publican en `127.0.0.1`; no es necesario abrir sus puertos a Internet. El
+archivo `compose.yaml` contiene los servicios `ssh-tunnel`, `streamlit` y
+`jupyter`. Los Dockerfiles definen las imágenes de la aplicación y del túnel.
 
-En el grupo de seguridad de la instancia del dashboard, permite SSH (TCP 22)
-solo desde la IP administrativa, y HTTP/HTTPS (TCP 80 y 443) desde Internet.
-Para que el túnel a la base funcione, el grupo de seguridad del servidor
-PostgreSQL debe permitir SSH desde la instancia del dashboard. No abras los
-puertos 5432 ni 8501 a Internet.
+## Tecnologías
 
-## 4. Preparar el servidor del dashboard
+- **Python**, **Streamlit** y **Plotly** para la aplicación y las gráficas.
+- **Pandas** y **NumPy** para la lectura, filtrado y cálculos descriptivos.
+- **PostgreSQL**, **SQLAlchemy** y **psycopg** para la fuente de datos en vivo.
+- **Jupyter** para exportar la instantánea.
+- **Docker Compose** y **OpenSSH** para ejecutar la aplicación y establecer el
+  túnel hacia AWS.
+- **Streamlit Community Cloud** para publicar la versión basada en archivo.
 
-Conéctate por SSH al servidor Linux. En Ubuntu, puedes instalar Docker y el
-complemento Compose con los paquetes de la distribución:
+## Estructura del proyecto
+
+```text
+.
+├── dashboard/
+│   ├── app.py                    # Aplicación Streamlit y análisis
+│   ├── Dockerfile                # Imagen de Streamlit
+│   ├── requirements.txt          # Dependencias de la aplicación
+│   └── datos/
+│       ├── terremotos.csv.gz     # Instantánea publicada
+│       └── instantanea.json      # Metadatos de extracción y cobertura
+├── docker/
+│   ├── jupyter/                  # Imagen y dependencias de Jupyter
+│   └── ssh-tunnel/               # Imagen del cliente SSH y known_hosts
+├── notebooks/
+│   └── exportar_datos.ipynb      # Exporta v_terremotos al CSV comprimido
+├── .streamlit/config.toml        # Tema visual
+└── compose.yaml                  # Servicios locales y conexión a PostgreSQL
+```
+
+## Ejecutar en local
+
+### Modo archivo: sin AWS ni Docker
+
+Requiere Python y los paquetes definidos en `dashboard/requirements.txt`.
+Desde la raíz del proyecto:
 
 ```bash
-sudo apt update
-sudo apt install -y docker.io docker-compose-v2
-sudo systemctl enable --now docker
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r dashboard/requirements.txt
+FUENTE_DATOS=archivo streamlit run dashboard/app.py
 ```
 
-Si quieres ejecutar Docker sin anteponer `sudo`, añade tu usuario al grupo
-`docker` y vuelve a iniciar sesión:
+Abre <http://localhost:8501>. En Windows, activa el entorno virtual con
+`.venv\Scripts\Activate.ps1` en PowerShell y establece
+`$env:FUENTE_DATOS = "archivo"` antes de ejecutar Streamlit.
 
-```bash
-sudo usermod -aG docker "$USER"
-exit
-```
+### Modo PostgreSQL: Docker y túnel SSH
 
-Vuelve a conectarte por SSH y comprueba la instalación:
-
-```bash
-docker --version
-docker compose version
-```
-
-Descarga o copia el proyecto en el servidor. Si está en un repositorio Git,
-clónalo usando su URL:
-
-```bash
-git clone <URL_DEL_REPOSITORIO>
-cd practica-aws-bastion
-```
-
-Si no está publicado en Git, copia la carpeta del proyecto al servidor y entra
-en ella. Los comandos de esta guía se ejecutan desde la carpeta que contiene
-`compose.yaml`.
-
-En el proveedor DNS, crea o actualiza el registro `A` del dominio elegido para
-que apunte a la IP pública de la instancia. Espera a que el cambio DNS se
-propague antes de configurar HTTPS. Si la IP pública puede cambiar al detener
-la instancia, asígnale una Elastic IP y utiliza esa dirección en el registro.
-
-## 5. Configurar el acceso a PostgreSQL
-
-En la raíz del proyecto, crea o edita el archivo `.env`. No copies credenciales
-reales a este README ni las publiques en el repositorio. Usa los valores
-correspondientes a tu entorno:
+Este modo requiere Docker Compose, acceso SSH al servidor que permite alcanzar
+PostgreSQL y una vista `v_terremotos` con el esquema indicado anteriormente.
+Configura un archivo `.env` local con los valores de tu entorno:
 
 ```dotenv
-# Nombre DNS o dirección IP del servidor que acepta SSH y aloja PostgreSQL.
-EC2_HOST=<HOST_O_IP_DEL_SERVIDOR_POSTGRES>
-
-# Ruta absoluta a la clave privada autorizada en el servidor PostgreSQL.
-SSH_KEY_PATH=/home/ubuntu/.ssh/clave-postgres.pem
-
-# Credenciales de la base de datos.
-POSTGRES_DB=sismos
-POSTGRES_USER=<USUARIO_POSTGRES>
-POSTGRES_PASSWORD=<CONTRASENA_POSTGRES>
+EC2_HOST=<HOST_O_IP_DEL_SERVIDOR_SSH>
+SSH_KEY_PATH=<RUTA_ABSOLUTA_A_LA_CLAVE_PRIVADA>
+POSTGRES_DB=<NOMBRE_DE_LA_BASE>
+POSTGRES_USER=<USUARIO>
+POSTGRES_PASSWORD=<CONTRASENA>
 ```
 
-Guarda la clave indicada en `SSH_KEY_PATH` en esa ruta del servidor Linux y
-restringe sus permisos:
+No uses valores de ejemplo literalmente. La clave debe estar autorizada para
+la conexión SSH y tener permisos restringidos; `.env` y las claves privadas no
+deben subirse a GitHub.
 
-```bash
-chmod 600 /home/ubuntu/.ssh/clave-postgres.pem
-```
-
-El archivo de clave debe existir antes de iniciar Compose. `EC2_HOST` es el
-host al que se conecta por SSH el contenedor del túnel; no es el host que se
-debe configurar en la aplicación. Dentro de Docker, la aplicación se conecta
-al servicio `ssh-tunnel`.
-
-El Compose también exige que `SSH_AUTH_SOCK` apunte al socket de un agente SSH.
-Inicia el agente y añade la misma clave:
+Inicia un agente SSH y añade la clave configurada:
 
 ```bash
 eval "$(ssh-agent -s)"
-ssh-add /home/ubuntu/.ssh/clave-postgres.pem
+ssh-add <RUTA_ABSOLUTA_A_LA_CLAVE_PRIVADA>
 ```
 
-`ssh-agent` define `SSH_AUTH_SOCK` en la sesión actual. Mantén esa sesión
-abierta al ejecutar los comandos de Docker Compose. Si cierras la sesión,
-inicia de nuevo el agente, añade la clave y vuelve a levantar los servicios.
-
-El archivo `docker/ssh-tunnel/known_hosts` fija la identidad SSH del servidor
-remoto y la conexión verifica esa identidad estrictamente. Si la clave del
-servidor no coincide, detente y verifica el cambio con el administrador antes
-de actualizar `known_hosts`; no desactives la verificación.
-
-Si se reinicia la instancia AWS, inicia de nuevo el agente, añade la clave y
-recrea el servicio para que Compose monte el nuevo socket:
-
-```bash
-eval "$(ssh-agent -s)"
-ssh-add /home/ubuntu/.ssh/clave-postgres.pem
-docker compose up -d --build --force-recreate streamlit
-```
-
-## 6. Construir e iniciar Streamlit
-
-Desde la raíz del proyecto, construye la imagen e inicia el dashboard. Compose
-iniciará también el servicio `ssh-tunnel`, del que depende Streamlit:
+Con el agente activo en esa misma sesión, inicia Streamlit y el túnel:
 
 ```bash
 docker compose up -d --build streamlit
-```
-
-Comprueba que los servicios estén activos y revisa sus registros:
-
-```bash
 docker compose ps
 docker compose logs --tail=100 ssh-tunnel streamlit
 ```
 
-En el servidor, Streamlit queda disponible en `http://127.0.0.1:8501`. Puedes
-probarlo desde una sesión SSH al propio servidor con:
-
-```bash
-curl -I http://127.0.0.1:8501
-```
-
-## 7. Publicar con HTTPS usando Caddy
-
-Caddy actuará como proxy inverso y solicitará automáticamente un certificado
-TLS para el dominio. Instálalo desde su [repositorio oficial para
-Ubuntu](https://caddyserver.com/docs/install#debian-ubuntu-raspbian):
-
-```bash
-sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-  | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-  | sudo tee /etc/apt/sources.list.d/caddy-stable.list
-sudo chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-sudo chmod o+r /etc/apt/sources.list.d/caddy-stable.list
-sudo apt update
-sudo apt install -y caddy
-```
-
-Edita `/etc/caddy/Caddyfile` y reemplaza su contenido por lo siguiente,
-cambiando `dashboard.ejemplo.com` por el dominio configurado en DNS:
-
-```caddyfile
-dashboard.ejemplo.com {
-    reverse_proxy 127.0.0.1:8501
-}
-```
-
-Valida la configuración y recarga Caddy:
-
-```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-sudo systemctl status caddy --no-pager
-```
-
-Caddy obtiene y renueva el certificado automáticamente cuando el dominio
-resuelve a esta instancia y los puertos 80 y 443 son accesibles desde Internet.
-Comprueba el sitio en `https://dashboard.ejemplo.com`. El profesor solo tiene
-que abrir esa URL en su navegador; no necesita instalar nada ni conectarse por
-SSH.
-
-Por defecto, cualquiera que conozca la URL podrá ver el dashboard. Si el
-contenido debe quedar limitado al profesor, añade autenticación en el proxy o
-un mecanismo de acceso equivalente antes de compartir el enlace.
-
-## 8. Detener, actualizar y diagnosticar
-
-Para detener los contenedores sin borrar datos de la base de datos:
+La aplicación local queda en <http://localhost:8501>. Para detener los
+contenedores:
 
 ```bash
 docker compose down
 ```
 
-Para reconstruir y volver a iniciar Streamlit después de actualizar el código:
+Jupyter puede iniciarse con `docker compose up -d jupyter` y se sirve solo en
+<http://localhost:8888>. El notebook de exportación guarda inicialmente sus
+archivos en `notebooks/datos_instantanea/`; después hay que copiarlos a
+`dashboard/datos/` para actualizar la instantánea que se publica.
 
-```bash
-docker compose up -d --build streamlit
-```
+## Publicación y actualización
 
-Problemas habituales:
+El despliegue actual se realiza desde el repositorio GitHub conectado a
+Streamlit Community Cloud, con `dashboard/app.py` como archivo principal. La
+aplicación publicada debe utilizar el modo `archivo` y tener disponibles los
+dos ficheros de `dashboard/datos/`. No necesita `POSTGRES_*`, una clave SSH ni
+la configuración Docker de AWS.
 
-- **El dashboard indica que no puede leer la base de datos:** revisa
-  `docker compose logs ssh-tunnel`, el valor de `EC2_HOST`, la clave, el agente
-  SSH, `known_hosts` y las reglas de red del puerto 22.
-- **Error de autenticación de PostgreSQL:** comprueba `POSTGRES_DB`,
-  `POSTGRES_USER` y `POSTGRES_PASSWORD` en `.env`.
-- **El dominio no carga o no tiene certificado:** comprueba que el DNS apunte a
-  la IP pública correcta, que los puertos 80 y 443 estén permitidos en el grupo
-  de seguridad y revisa `sudo journalctl -u caddy --no-pager`.
-- **Caddy responde, pero la aplicación no:** comprueba que Streamlit está
-  activo con `docker compose ps` y que responde en
-  `http://127.0.0.1:8501` desde el servidor.
+Para actualizar la versión publicada:
 
-## 9. Seguridad
+1. Ejecuta el notebook de exportación con acceso a la base de datos.
+2. Copia `terremotos.csv.gz` e `instantanea.json` a `dashboard/datos/`.
+3. Revisa los metadatos y confirma los cambios en Git.
+4. Publica los cambios en la rama conectada a Streamlit Community Cloud; el
+   servicio reconstruirá la aplicación.
 
-- No publiques `.env`, contraseñas ni claves privadas.
-- No abras los puertos 8501 o 5432 a Internet. Caddy es el único punto de
-  entrada público de la aplicación.
-- Mantén SSH (TCP 22) limitado a las direcciones IP administrativas necesarias.
-- Mantén activa la comprobación de la identidad del servidor SSH.
+## Seguridad y limitaciones
 
-## 10. Costes y capa gratuita de AWS
+- No publiques `.env`, contraseñas, claves privadas ni otros secretos. El
+  `.gitignore` excluye los archivos locales sensibles más habituales.
+- La URL publicada es accesible para quienes la tengan; los datos del catálogo
+  USGS son públicos, pero no se deben incluir credenciales en el repositorio.
+- El modo archivo es una instantánea: no representa datos en tiempo real.
+- Las ubicaciones se agrupan mediante una regla aproximada sobre el texto
+  `place`; no se normalizan mediante límites geográficos.
+- Los resultados son estadísticas descriptivas del catálogo, no predicciones
+  ni recomendaciones de seguridad.
 
-Este despliegue no garantiza un coste de 0 €. Comprueba el saldo y las
-restricciones de tu cuenta AWS Student, AWS Academy o AWS Free Tier antes de
-crear recursos: sus créditos, límites y servicios permitidos pueden ser
-distintos.
+## Referencias
 
-Los principales conceptos que pueden consumir créditos o generar cargos son:
-
-- **EC2 y EBS:** la instancia Linux del dashboard y el almacenamiento asociado.
-  Si PostgreSQL está en otra instancia, esa instancia también tiene su propio
-  coste.
-- **Direcciones IPv4 públicas:** AWS indica una tarifa de 0,005 USD por hora y
-  dirección (aproximadamente 3,60 USD por mes de 30 días). La instancia del
-  dashboard necesita una dirección pública para el dominio; la instancia de
-  PostgreSQL podría necesitar otra, según cómo esté configurada la red.
-- **Dominio y DNS:** registrar un dominio tiene un coste aparte. Si usas una
-  zona pública alojada en Route 53, su precio estándar comienza en 0,50 USD al
-  mes; puedes usar un proveedor DNS distinto.
-- **Transferencia de datos:** revisa las tarifas y límites aplicables a tu
-  cuenta, región y volumen de visitas.
-
-Caddy y los certificados TLS de Let's Encrypt no requieren una licencia de
-pago, pero eso no elimina los posibles costes de AWS descritos arriba.
-
-La oferta actual de AWS para cuentas Free Tier nuevas anuncia hasta 200 USD en
-créditos durante un máximo de seis meses; no es una exención permanente y no
-significa que esos términos se apliquen a una cuenta Student/AWS Academy.
-Consulta el saldo y la fecha de caducidad en la consola de facturación y usa la
-[calculadora de precios de AWS](https://calculator.aws/) para estimar el coste
-en tu región. Para más información, consulta la [oferta AWS Free
-Tier](https://aws.amazon.com/free/), los [precios de IPv4
-pública](https://aws.amazon.com/vpc/pricing/) y los [precios de Route
-53](https://aws.amazon.com/route53/pricing/).
+- [USGS Earthquake Catalog — API FDSN](https://earthquake.usgs.gov/fdsnws/event/1/)
+- [Documentación de Streamlit](https://docs.streamlit.io/)
+- [Documentación de Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud)
+- [Documentación de Plotly para Python](https://plotly.com/python/)
