@@ -1,0 +1,74 @@
+services:
+  ssh-tunnel:
+    build:
+      context: ./docker/ssh-tunnel
+    container_name: ssh-tunnel
+    environment:
+      SSH_AUTH_SOCK: /ssh-agent
+    command:
+      - sh
+      - -c
+      - >
+        cp /ssh/key /tmp/key && chmod 600 /tmp/key &&
+        tr -d '\r' < /ssh/known_hosts > /tmp/known_hosts &&
+        exec ssh -N
+        -i /tmp/key
+        -o UserKnownHostsFile=/tmp/known_hosts
+        -o StrictHostKeyChecking=yes
+        -o ExitOnForwardFailure=yes
+        -o ServerAliveInterval=30
+        -o ServerAliveCountMax=3
+        -L 0.0.0.0:5432:127.0.0.1:5432
+        ubuntu@${EC2_HOST:?Define EC2_HOST en .env}
+    volumes:
+      - ${SSH_KEY_PATH:?Define SSH_KEY_PATH en .env}:/ssh/key:ro
+      - ./docker/ssh-tunnel/known_hosts:/ssh/known_hosts:ro
+      - ${SSH_AUTH_SOCK:?Start ssh-agent and add the EC2 key first}:/ssh-agent
+    healthcheck:
+      test: ["CMD-SHELL", "pidof ssh > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  jupyter:
+    build:
+      context: ./docker/jupyter
+    container_name: jupyter
+    userns_mode: keep-id
+    ports:
+      - "127.0.0.1:8888:8888"
+    environment:
+      POSTGRES_HOST: ssh-tunnel
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-sismos}
+      POSTGRES_USER: ${POSTGRES_USER:-sismos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en .env}
+    volumes:
+      - ./notebooks:/home/jovyan/work
+    depends_on:
+      ssh-tunnel:
+        condition: service_healthy
+    restart: unless-stopped
+  
+  streamlit:
+    build:
+      context: ./dashboard
+    container_name: streamlit
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      FUENTE_DATOS: db
+      POSTGRES_HOST: ssh-tunnel
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-sismos}
+      POSTGRES_USER: ${POSTGRES_USER:-sismos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en .env}
+    volumes:
+      - ./dashboard/app.py:/app/app.py:ro
+      - ./.streamlit:/app/.streamlit:ro
+    depends_on:
+      ssh-tunnel:
+        condition: service_healthy
+    restart: unless-stopped

@@ -1,0 +1,4 @@
+psycopg[binary]
+sqlalchemy
+requests
+plotly
